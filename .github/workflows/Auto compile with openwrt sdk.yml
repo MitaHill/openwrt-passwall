@@ -131,7 +131,7 @@ jobs:
           - container_tag: x86_64-21.02.7
             ver: "22.03-"
 
-          - container_tag: x86_64-24.10.5
+          - container_tag: x86_64-openwrt-24.10
             ver: "23.05-24.10"
 
           - container_tag: x86-64-SNAPSHOT
@@ -183,7 +183,7 @@ jobs:
   job_trigger_packages:
     name: Trigger packages cache workflow
     needs: [job_check, job_build_passwall]
-    if: needs.job_check.outputs.has_update == 'true' && needs.job_build_passwall.result == 'success'
+    if: github.repository == 'Openwrt-Passwall/openwrt-passwall' && needs.job_check.outputs.has_update == 'true' && needs.job_build_passwall.result == 'success'
     runs-on: ubuntu-26.04
     steps:
       - name: Trigger Auto Cache Software Release JSONs
