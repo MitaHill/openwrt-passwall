@@ -1724,6 +1724,49 @@ acl_app() {
 	fi
 }
 
+wait_core_ready() {
+	local ports redir_ports
+	eval "$(awk -F= '
+		/^ACL_.*_(redir|dns)_port=/ {
+			gsub(/'\''/, "", $2)
+			if ($2 ~ /^[0-9]+$/) {
+				if (!seen[$2]++) all = all ? all " " $2 : $2
+				if ($1 ~ /_redir_port$/ && !rseen[$2]++) redir = redir ? redir " " $2 : $2
+			}
+		}
+		END {
+			printf "ports='\''%s'\''\nredir_ports='\''%s'\''\n", all, redir
+		}
+	' "$TMP_PATH/var" 2>/dev/null)"
+	[ -n "$ports" ] || return 0
+	log_i18n 0 "Waiting for proxy core to be ready..."
+	local step=1 max_iter=10 i=0 port pending
+	command -v usleep >/dev/null 2>&1 && { step=0; max_iter=50; }
+	while :; do
+		pending=""
+		for port in $ports; do
+			[ "$(check_port_exists "$port" tcp,udp)" -gt 0 ] 2>/dev/null || pending="$pending $port"
+		done
+		[ -z "$pending" ] && return 0
+		i=$((i + 1))
+		[ "$i" -ge "$max_iter" ] && break
+		[ "$step" = "0" ] && usleep 200000 || sleep 1
+	done
+	log_i18n 0 "Proxy core failed to listen on ports:%s within 10s." "$pending"
+	local global_port=$(get_cache_var "ACL_GLOBAL_redir_port")
+	if [ "$ENABLED_DEFAULT_ACL" = "1" ] && [ -n "$global_port" ]; then
+		[ "$(check_port_exists "$global_port" tcp,udp)" -gt 0 ] 2>/dev/null || return 1
+		return 0
+	fi
+	if [ "$ENABLED_DEFAULT_ACL" != "1" ] && [ -n "$redir_ports" ]; then
+		for port in $redir_ports; do
+			[ "$(check_port_exists "$port" tcp,udp)" -gt 0 ] 2>/dev/null && return 0
+		done
+		return 1
+	fi
+	return 0
+}
+
 start() {
 	busybox pgrep -f ${TMP_PATH}/bin > /dev/null 2>&1 && {
 		logger -t PSW-RESTART "Upgrade or overload residue is detected, and the subprocess is being called to perform complete cleaning..."
@@ -1750,6 +1793,7 @@ start() {
 	nftflag=0
 	USE_TABLES=""
 	check_run_environment
+	set_cache_var "USE_TABLES" "$USE_TABLES"
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		[ "$(uci -q get dhcp.@dnsmasq[0].dns_redirect)" = "1" ] && {
 			uci -q set ${CONFIG}.@global[0].dnsmasq_dns_redirect='1'
@@ -1772,8 +1816,20 @@ start() {
 			return 1
 		}
 	}
+	if [ "$USE_TABLES" = "nftables" ] && [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; }; then
+		[ "$ENABLED_ACLS" = "1" ] && {
+			[ "${TCP_PROXY_WAY}" = "tproxy" ] && is_tproxy="TPROXY" || unset is_tproxy
+			acl_app
+			ACL_APP_STARTED=1
+		}
+		wait_core_ready || {
+			log_i18n 0 "Proxy core failed to start. Stopping the service."
+			stop
+			return 1
+		}
+	fi
 	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh start
-	set_cache_var "USE_TABLES" "$USE_TABLES"
 	if [ "$ENABLED_DEFAULT_ACL" = 1 ] || [ "$ENABLED_ACLS" = 1 ]; then
 		bridge_nf_ipt=$(sysctl -e -n net.bridge.bridge-nf-call-iptables)
 		set_cache_var "bak_bridge_nf_ipt" "$bridge_nf_ipt"
@@ -1806,7 +1862,17 @@ start() {
 stop() {
 	clean_log
 	eval_cache_var
-	[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	if [ "${PASSWALL_RESTART:-0}" = "1" ] && [ "$USE_TABLES" = "nftables" ] &&
+	   [ "$(config_n_get @global_forwarding[0] prefer_nft 1)" = "1" ] &&
+	   [ "$(config_n_get @global_forwarding[0] reload_blackhole 0)" = "1" ] &&
+	   { [ "$ENABLED_DEFAULT_ACL" = "1" ] || [ "$ENABLED_ACLS" = "1" ]; } &&
+	   { [ "$(config_n_get @global[0] enabled 0)" = "1" ] || [ "$(config_n_get @global[0] acl_enable 0)" = "1" ]; } &&
+	   [ "$(config_n_get @global[0] flush_set_on_reboot 0)" != "1" ] &&
+	   [ "$(config_n_get @global[0] flush_set 0)" != "1" ]; then
+		source $APP_PATH/nftables.sh blackhole
+	else
+		[ -n "$USE_TABLES" ] && source $APP_PATH/${USE_TABLES}.sh stop
+	fi
 	delete_ip2route
 	# 结束 SS 插件进程
 	# kill_all xray-plugin v2ray-plugin obfs-local shadow-tls

@@ -158,6 +158,12 @@ o.default = 1
 o.rmempty = false
 o.description = translate("Automatically add the IP ranges of the router's LAN interface to the direct list, so that traffic to them bypasses the core.")
 
+o = s:option(Flag, "reload_blackhole", translate("Blackhole Proxy Traffic on Reload"))
+o:depends("prefer_nft", "1")
+o.default = 0
+o.rmempty = false
+o.description = translate("During reload, drop traffic destined for the proxy until the proxy core is ready, preventing leaks via direct connection. Only supported with nftables.")
+
 if has_xray then
 	s_xray = m:section(NamedSection, "@global_xray[0]", "global_xray", "Xray " .. translate("Settings"))
 

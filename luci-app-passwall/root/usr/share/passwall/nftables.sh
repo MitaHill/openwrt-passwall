@@ -270,10 +270,17 @@ gen_nftset() {
 		create) nft "add set $NFTABLE_NAME $name $definition" ;;
 		replace)
 			# Set flags cannot be changed in place. Replace the set atomically.
-			nft -f - <<-EOF
+			if ! nft -f - 2>/dev/null <<-EOF
 			delete set $NFTABLE_NAME $name
 			create set $NFTABLE_NAME $name $definition
 			EOF
+			then
+				delete_nftables_batch chains_only
+				nft -f - <<-EOF
+				delete set $NFTABLE_NAME $name
+				create set $NFTABLE_NAME $name $definition
+				EOF
+			fi
 			;;
 	esac
 }
@@ -296,7 +303,7 @@ get_jump_nft() {
 load_acl() {
 	{ [ "$ENABLED_ACLS" = "1" ] || { [ "$ENABLED_DEFAULT_ACL" = "1" ] && [ "$CLIENT_PROXY" = "1" ]; }; } && log_i18n 1 "Access Control:"
 	[ "$ENABLED_ACLS" = 1 ] && {
-		acl_app
+		[ "$ACL_APP_STARTED" = "1" ] || acl_app
 		for sid in $(ls -F ${TMP_ACL_PATH} | grep '/$' | awk -F '/' '{print $1}' | grep -v 'default'); do
 			eval "$(uci -q show "${CONFIG}.${sid}" | cut -d'.' -sf 3-)"
 
@@ -1212,6 +1219,24 @@ add_firewall_rule() {
 		nft_output_chain="PSW_OUTPUT_MANGLE"
 	fi
 
+	local NFT_ATOMIC_BATCH=""
+	if nft list chain $NFTABLE_NAME PSW_RULE >/dev/null 2>&1; then
+		NFT_ATOMIC_BATCH="$TMP_PATH/atomic_reload.nft"
+		: > "$NFT_ATOMIC_BATCH"
+		nft() {
+			case "$*" in
+				"add set "*|"create set "*|"delete set "*)
+					command nft "$@"
+					;;
+				"add "*|"insert "*|"flush "*|"delete "*|"replace "*|"create "*)
+					printf '%s\n' "$*" >> "$NFT_ATOMIC_BATCH"
+					;;
+				*)
+					command nft "$@"
+					;;
+			esac
+		}
+	fi
 	nft "add chain $NFTABLE_NAME PSW_DIVERT"
 	nft "flush chain $NFTABLE_NAME PSW_DIVERT"
 	# Only TCP, UDP Invalid.
@@ -1569,12 +1594,27 @@ add_firewall_rule() {
 		done
 	}
 
+	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
+	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
+
+	if [ -n "$NFT_ATOMIC_BATCH" ]; then
+		unset -f nft
+		local del_batch rc=0
+		if del_batch=$(delete_nftables_batch chains_only print); then
+			{
+				[ -n "$del_batch" ] && printf '%s\n' "$del_batch"
+				cat "$NFT_ATOMIC_BATCH"
+			} | nft -f - || rc=1
+		else
+			rc=1
+		fi
+		rm -f "$NFT_ATOMIC_BATCH"
+		[ "$rc" = "0" ] || return 1
+	fi
+
 	if [ "$BYPASS_NODE" != "0" ]; then
 		filter_direct_node_list > /dev/null 2>&1 &
 	fi
-
-	nft "insert rule $NFTABLE_NAME mangle_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
-	nft "insert rule $NFTABLE_NAME nat_output meta skgid $DIRECT_GID counter return comment \"PSW_DIRECT\""
 
 	log_i18n 0 "%s firewall rules load complete!" "nftables"
 }
@@ -1625,7 +1665,7 @@ delete_nftables_batch() {
 				print "delete rule", table, chain, "handle", $NF
 		}
 		$1 == "set" && $3 == "{" && $2 ~ /^psw_[[:alnum:]_]+$/ {
-			if (flush_sets == 1 || $2 in delete_set || $2 ~ /^psw_.+_shunt6?_static$/)
+			if (flush_sets != "chains_only" && (flush_sets == 1 || $2 in delete_set || $2 ~ /^psw_.+_shunt6?_static$/))
 				sets_to_delete[++set_count] = $2
 		}
 		END {
@@ -1638,7 +1678,12 @@ delete_nftables_batch() {
 				print "delete set", table, sets_to_delete[i]
 		}
 	') || return 1
-	[ -z "$batch" ] || printf '%s\n' "$batch" | nft -f -
+	[ -z "$batch" ] && return 0
+	if [ "$2" = "print" ]; then
+		printf '%s\n' "$batch"
+	else
+		printf '%s\n' "$batch" | nft -f -
+	fi
 }
 
 del_firewall_rule() {
@@ -1693,8 +1738,65 @@ gen_include() {
 	return 0
 }
 
+blackhole_nftables() {
+	local rules batch
+	rules=$(nft -t -a list table $NFTABLE_NAME 2>/dev/null) || return 1
+	batch=$(printf '%s\n' "$rules" | awk -v table="$NFTABLE_NAME" '
+		$1 == "chain" && $3 == "{" {
+			chain = $2
+			if (chain == "PSW_DIVERT")
+				print "flush chain", table, "PSW_DIVERT"
+			else if (chain == "PSW_RULE") {
+				print "flush chain", table, "PSW_RULE"
+				print "add rule", table, "PSW_RULE counter drop"
+			}
+			next
+		}
+		$1 == "}" { chain = ""; next }
+		chain ~ /^PSW_(NAT|OUTPUT_NAT|DNS|ICMP_REDIRECT|MANGLE|MANGLE_V6)$/ && /# handle [0-9]+$/ {
+			handle = $NF
+			line = $0
+			sub(/^[[:space:]]+/, "", line)
+			sub(/[[:space:]]+# handle [0-9]+$/, "", line)
+			# Leave trailing comments untouched so words like "redirect" in comments do not match.
+			body = line
+			cmt = ""
+			if (match(line, /[[:space:]]+comment ".*"$/)) {
+				body = substr(line, 1, RSTART - 1)
+				cmt = substr(line, RSTART)
+			}
+			changed = 0
+			if (sub(/tproxy (ip6? )?to :[0-9]+/, "drop", body)) changed = 1
+			else if (sub(/redirect to :[0-9]+/, "drop", body)) changed = 1
+			else if (sub(/[[:space:]]redirect$/, " drop", body) || sub(/[[:space:]]redirect[[:space:]]/, " drop ", body)) changed = 1
+			if (changed) {
+				sub(/counter packets [0-9]+ bytes [0-9]+/, "counter", body)
+				print "replace rule", table, chain, "handle", handle, body cmt
+			}
+		}
+	') || return 1
+	[ -n "$batch" ] && printf '%s\n' "$batch" | nft -f -
+}
+
+blackhole() {
+	[ -z "$(command -v log_i18n)" ] && . "$UTILS_PATH"
+	if blackhole_nftables; then
+		ip rule del fwmark ${FWMARK} 2>/dev/null
+		ip route del local 0.0.0.0/0 dev lo table 999 2>/dev/null
+		ip -6 rule del fwmark ${FWMARK} 2>/dev/null
+		ip -6 route del local ::/0 dev lo table 999 2>/dev/null
+		flush_include 2>/dev/null || :
+		log_i18n 0 "Switched %s proxy rules to blackhole during reload." "nftables"
+	else
+		stop
+	fi
+}
+
 start() {
-	[ "$ENABLED_DEFAULT_ACL" = 0 ] && [ "$ENABLED_ACLS" = 0 ] && return
+	[ "$ENABLED_DEFAULT_ACL" = 0 ] && [ "$ENABLED_ACLS" = 0 ] && {
+		nft list chain $NFTABLE_NAME PSW_RULE >/dev/null 2>&1 && stop
+		return
+	}
 	add_firewall_rule
 	gen_include
 }
@@ -1736,6 +1838,9 @@ update_wan_sets)
 	;;
 update_lan_sets)
 	update_lan_sets
+	;;
+blackhole)
+	blackhole
 	;;
 stop)
 	stop
